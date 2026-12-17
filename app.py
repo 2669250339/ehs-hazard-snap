@@ -14,6 +14,7 @@ from html import escape
 from io import BytesIO
 from ipaddress import ip_address
 from math import ceil
+from time import monotonic
 from urllib.parse import urlsplit
 
 import openpyxl
@@ -60,6 +61,7 @@ SYSTEM_PROMPT = """扮演资深注册安全工程师，执行全景隐患排查�
 先输出可见项，再列复核项。复核项名称用“核实……”表述，写明复核位置、方法和不符合时的措施。看不到不等于缺失；防爆等级、接地电阻、报警器、灭火器或劳保穿戴等不确定时不得断言不合规。
 四、只返回一个完整的 JSON 对象，根不能是数组，不要 Markdown、解释或扫描过程。所有条目都使用下列字段，中文简写以节省输出，不能为了凑数编造，无相关发现时 hazards 为 []。
 {"scene_summary":"一句话概括现场场景与主要作业","hazards":[{"hazard_name":"简明具体的单项隐患或复核事项","location_in_image":"方位和对象，盲区注明不可见","evidence_type":"画面确切可见或需现场复核，二选一","category":"危化品/防静电/电气防爆/机械/高处作业/消防/密闭与泄漏/个体防护/现场定置/其他中选一","risk_level":"重大隐患或一般隐患，可附（红）（橙）（黄）（蓝）之一","lec_estimate":"简述L×E×C=D，参数不足写待核实","rectification":"具体可执行的控制、整改和验收措施","regulation":"参考法规或国标"}]}
+每条隐患的 rectification 和 regulation 各限 1～2 句，精简专业。前者直述措施与验收要点，后者只列适用依据，不写长篇解释。
 分级仅供人工初筛，不得用 LEC 直接认定法定重大隐患。不确定的法规或条款一律写“待人工复核具体条款”，严禁编造条款号。"""
 
 
@@ -211,7 +213,7 @@ def compress_photo(upload):
         if source.width * source.height > 52_000_000:
             raise ValueError("图片像素过高，请先缩小图片。")
         # 先缩小再校正手机 EXIF 方向，避免为整张原图分配多份内存。
-        source.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
+        source.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
         image = ImageOps.exif_transpose(source)
         if "A" in image.getbands() or "transparency" in image.info:
             rgba = image.convert("RGBA")
@@ -219,7 +221,7 @@ def compress_photo(upload):
             image.paste(rgba, mask=rgba.getchannel("A"))
         image = image.convert("RGB")
         output = BytesIO()
-        image.save(output, format="JPEG", quality=88)
+        image.save(output, format="JPEG", quality=80)
         return output.getvalue()
 
 
@@ -308,52 +310,107 @@ def check_endpoint(url):
         return False
 
 
-def identify(photo, key, url, model, scene):
+def safe_error(e, key):
+    # 不记录请求对象、凭据和可能被中转站回显的照片。
+    message = str(e)
+    if key:
+        message = message.replace(key, "[已隐藏]")
+    message = re.sub(r"(?i)(\bbearer\s+|\bapi[_-]?key['\"]?\s*[:=]\s*['\"]?)[^\s,;'\"&]+",
+                     r"\1[已隐藏]", message)
+    message = re.sub(r"(?i)data:image/[^;]+;base64,[a-z0-9+/=]+", "[照片已隐藏]", message)
+    return f"{type(e).__name__}: {message}"
+
+
+def start_stream(client, request, removed):
+    # 仅在接口明确拒绝可选参数时移除它；不要把流式错误误判为 detail 不兼容。
+    while True:
+        try:
+            return client.chat.completions.create(stream=True, **request)
+        except (APIStatusError, TypeError) as exc:
+            if isinstance(exc, APIStatusError) and exc.status_code not in (400, 422):
+                raise
+            reason = str(exc).lower()
+            if "max_tokens" in reason or "max_completion_tokens" in reason:
+                field = "max_tokens"
+            elif "response_format" in reason or "json_object" in reason or "json mode" in reason:
+                field = "response_format"
+            elif "detail" in reason and "stream" not in reason:
+                field = "detail"
+            else:
+                raise
+            if field in removed:
+                raise
+            removed.append(field)
+            if field == "detail":
+                image = request["messages"][1]["content"][1]["image_url"]
+                image.pop("detail", None)
+            else:
+                request.pop(field, None)
+
+
+def read_stream(stream, progress):
+    parts, count, finish = [], 0, None
+    last_update = None
+    try:
+        for chunk in stream:
+            if not chunk.choices:  # 部分服务会单独发送用量统计帧。
+                continue
+            choice = chunk.choices[0]
+            finish = getattr(choice, "finish_reason", None) or finish
+            piece = getattr(getattr(choice, "delta", None), "content", None)
+            if not isinstance(piece, str) or not piece:
+                continue
+            parts.append(piece)
+            count += len(piece)
+            # 限制页面刷新频率，避免每个 token 都触发一次前端更新。
+            t = monotonic()
+            if last_update is None or t - last_update >= 0.15:
+                progress.caption(f"正在流式接收模型输出（已接收 {count} 字符）")
+                last_update = t
+    finally:
+        close = getattr(stream, "close", None)
+        if callable(close):
+            close()
+    raw = "".join(parts)
+    if not raw.strip():
+        raise ReviewError("流式响应未收到有效文本，服务可能不支持流式输出。")
+    progress.caption(f"正在流式接收模型输出（已接收 {count} 字符）")
+    return raw, finish
+
+
+def identify(photo, key, url, model, scene, progress, debug):
     if not check_endpoint(url):
         raise ReviewError("接口地址不可用，请检查公网 HTTPS 地址和网络连接。")
     photo_url = "data:image/jpeg;base64," + base64.b64encode(photo).decode("ascii")
     prompt = f"{SYSTEM_PROMPT}\n本次排查场景：{scene}\n专项清单：{SCENES[scene]}"
-    params = {"max_tokens": 4000, "response_format": {"type": "json_object"}}
-    removed = []
-    with OpenAI(api_key=key, base_url=url, timeout=120.0, max_retries=0,
+    request = {
+        "model": model, "max_tokens": 4000, "response_format": {"type": "json_object"},
+        "messages": [
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": [
+                {"type": "text", "text": "逐区排查整张图，对照专项清单查漏，输出包含所有独立检查项的中文 JSON 对象。"},
+                {"type": "image_url", "image_url": {"url": photo_url, "detail": "high"}},
+            ]},
+        ],
+    }
+    with OpenAI(api_key=key, base_url=url, timeout=180.0, max_retries=0,
                 http_client=DefaultHttpxClient(follow_redirects=False)) as client:
-        while True:
-            image = {"url": photo_url}
-            if "detail" not in removed:
-                image["detail"] = "high"
-            try:
-                reply = client.chat.completions.create(
-                    model=model, **params,
-                    messages=[
-                        {"role": "system", "content": prompt},
-                        {"role": "user", "content": [
-                            {"type": "text", "text": "逐区排查整张图，对照专项清单查漏，输出包含所有独立检查项的中文 JSON 对象。"},
-                            {"type": "image_url", "image_url": image},
-                        ]},
-                    ],
-                )
-                break
-            except (APIStatusError, TypeError) as exc:
-                # 中转站参数兼容：每个可选参数最多移除一次，鉴权、限流等错误不重试。
-                if isinstance(exc, APIStatusError) and exc.status_code not in (400, 422):
-                    raise
-                reason = str(exc).lower()
-                if "max_tokens" in reason or "max_completion_tokens" in reason:
-                    field = "max_tokens"
-                elif "response_format" in reason or "json_object" in reason or "json mode" in reason:
-                    field = "response_format"
-                elif "detail" in reason or isinstance(exc, APIStatusError):
-                    field = "detail"
-                else:
-                    raise
-                if field in removed:
-                    raise
-                removed.append(field)
-                params.pop(field, None)
-    choice = reply.choices[0] if reply.choices else None
-    raw = choice.message.content if choice else ""
-    return {"raw": raw if isinstance(raw, str) else "", "finish": getattr(choice, "finish_reason", None),
-            "scene": scene, "removed": removed, "model": model}
+        progress.caption("正在流式接收模型输出（已接收 0 字符）")
+        try:
+            stream = start_stream(client, request, debug["removed"])
+            raw, finish = read_stream(stream, progress)
+        except Exception as e:
+            # 鉴权、权限、额度或限流问题无法通过切换接收方式解决。
+            if isinstance(e, APIStatusError) and e.status_code in (401, 402, 403, 429):
+                raise
+            debug["fallback"] = safe_error(e, key)
+            progress.warning("流式接收失败，正在回退至非流式请求（仅一次）…")
+            # 单独使用第二次返回，不混入流式请求中途收到的片段。
+            reply = client.chat.completions.create(stream=False, **request)
+            choice = reply.choices[0] if reply.choices else None
+            raw = choice.message.content if choice else ""
+            finish = getattr(choice, "finish_reason", None)
+    debug.update(raw=raw if isinstance(raw, str) else "", finish=finish)
 
 
 def text_width(text):
@@ -472,32 +529,34 @@ def reset_draft():
 
 def analyze_photo(photo, api, scene):
     s = st.session_state
-    s.pop("debug_result", None)
+    debug = {"scene": scene, "model": api[2], "removed": [], "finish": None, "raw": ""}
+    s.debug_result = debug
+    progress = st.empty()
     try:
-        debug = identify(photo, *api, scene)
-        s.debug_result = debug
+        identify(photo, *api, scene, progress, debug)
+        # 完整接收后才解析 JSON，格式异常或模型输出截断不会重复发起请求。
         result = parse_result(debug["raw"])
         rows = result["hazards"]
         debug.update(received=result["received"], parsed=len(rows), partial=result["partial"])
         if not rows and result["received"]:
             raise ReviewError("所有条目均缺少有效名称，未替换原复核单。")
         set_review(rows, scene, result["scene_summary"])
-    except APIConnectionError as e:
-        st.error("连接失败或超时，请检查网络和接口地址。")
-        # 只展示脱敏后的异常文本，不输出请求对象或完整堆栈。
-        message = str(e)
-        if api[0]:
-            message = message.replace(api[0], "[已隐藏]")
-        message = re.sub(r"(?i)(\bbearer\s+|\bapi[_-]?key['\"]?\s*[:=]\s*['\"]?)[^\s,;'\"&]+",
-                         r"\1[已隐藏]", message)
-        with st.expander("查看连接异常详情（已脱敏）"):
-            st.text(f"{type(e).__name__}: {message}")
-    except APIStatusError as exc:
-        st.error(f"识别服务返回错误（{exc.status_code}），请检查密钥、额度或模型的图片支持。")
     except ReviewError as exc:
         st.warning(str(exc))
-    except Exception:
-        st.error("识别服务返回异常，原复核单未改动，请稍后重试或手工填写。")
+    except Exception as e:
+        if isinstance(e, APIConnectionError):
+            st.error("连接失败或超时，请检查网络和接口地址。")
+        elif isinstance(e, APIStatusError):
+            st.error(f"识别服务返回错误（{e.status_code}），请检查密钥、额度或模型的图片支持。")
+        else:
+            st.error("识别服务返回异常，原复核单未改动，请稍后重试或手工填写。")
+        debug["error"] = safe_error(e, api[0])
+        with st.expander("查看连接异常详情（已脱敏）"):
+            if debug.get("fallback"):
+                st.text("流式请求：" + debug["fallback"])
+            st.text(debug["error"])
+    finally:
+        progress.empty()
 
 
 def debug_panel(debug):
@@ -509,6 +568,12 @@ def debug_panel(debug):
         st.warning(f"已跳过 {count - parsed} 条无名称或格式错误的记录，请检查原始返回。")
     with st.expander("查看模型原始返回与解析条数（调试用）"):
         st.text(f"模板：{debug['scene']}　模型：{debug['model']}")
+        mode = "非流式（回退一次）" if debug.get("fallback") else "流式"
+        st.text(f"接收方式：{mode}　返回文本：{len(debug['raw'])} 字符")
+        if debug.get("fallback"):
+            st.text("流式失败原因（已脱敏）：" + debug["fallback"])
+        if debug.get("error"):
+            st.text("请求异常（已脱敏）：" + debug["error"])
         st.text(f"可读数组条数：{count if count is not None else '未知'}　成功解析：{parsed} 条\n"
                 f"结束原因：{debug['finish'] or '未提供'}　回退移除参数：{'、'.join(debug['removed']) or '无'}")
         st.code(debug["raw"] or "（空响应）", language="json")
