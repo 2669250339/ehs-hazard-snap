@@ -482,8 +482,16 @@ def analyze_photo(photo, api, scene):
         if not rows and result["received"]:
             raise ReviewError("所有条目均缺少有效名称，未替换原复核单。")
         set_review(rows, scene, result["scene_summary"])
-    except APIConnectionError:
+    except APIConnectionError as e:
         st.error("连接失败或超时，请检查网络和接口地址。")
+        # 只展示脱敏后的异常文本，不输出请求对象或完整堆栈。
+        message = str(e)
+        if api[0]:
+            message = message.replace(api[0], "[已隐藏]")
+        message = re.sub(r"(?i)(\bbearer\s+|\bapi[_-]?key['\"]?\s*[:=]\s*['\"]?)[^\s,;'\"&]+",
+                         r"\1[已隐藏]", message)
+        with st.expander("查看连接异常详情（已脱敏）"):
+            st.text(f"{type(e).__name__}: {message}")
     except APIStatusError as exc:
         st.error(f"识别服务返回错误（{exc.status_code}），请检查密钥、额度或模型的图片支持。")
     except ReviewError as exc:
